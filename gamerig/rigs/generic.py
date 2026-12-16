@@ -107,7 +107,7 @@ if is_selected('{self.bone}'):
             var.targets[0].id = self.obj
             var.targets[0].data_path = pb[bone].path_from_id() + '["Rig/Phy"]'
 
-            drv_modifier = self.obj.animation_data.drivers[-1].modifiers[0]
+            drv_modifier = self.obj.animation_data.drivers[-1].modifiers.new('GENERATOR')
 
             drv_modifier.mode            = 'POLYNOMIAL'
             drv_modifier.poly_order      = 1
