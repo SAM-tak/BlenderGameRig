@@ -22,6 +22,7 @@ import bpy
 from bpy.props import IntProperty, EnumProperty, StringProperty
 from mathutils import Color
 import re
+from time import perf_counter
 
 from .utils import get_rig_type, write_metarig, write_widget, unique_name, get_rig_name
 from . import rig_lists, generate
@@ -105,10 +106,12 @@ class ArmaturePanel(bpy.types.Panel):
         if obj.mode in {'POSE', 'OBJECT'}:
             layout.row().prop(armature.gamerig, "rig_name", text="Rig Name")
             rig_name = get_rig_name(obj)
-            target = next((i for i in context.collection.objects if i != obj and i.type == 'ARMATURE' and i.name == rig_name), None)
+            target = generate.get_generation_target(context, obj, rig_name)
             if target:
                 layout.row().box().label(text="Overwrite to '%s'" % target.name, icon='INFO')
-                layout.row().operator(GenerateOperator.bl_idname, text="Regenerate Rig", icon='POSE_HLT')
+                row = layout.row()
+                row.operator_context = 'INVOKE_DEFAULT'
+                row.operator(GenerateOperator.bl_idname, text="Regenerate Rig", icon='POSE_HLT')
                 if obj.mode == 'OBJECT':
                     layout.separator()
                     row = layout.row(align=True).split(factor=0.06)
@@ -118,7 +121,9 @@ class ArmaturePanel(bpy.types.Panel):
             else:
                 rig_name = unique_name(bpy.data.objects.keys(), rig_name)
                 layout.row().box().label(text="Create new armature '%s'" % rig_name, icon='INFO')
-                layout.row().operator(GenerateOperator.bl_idname, text="Generate New Rig", icon='POSE_HLT')
+                row = layout.row()
+                row.operator_context = 'INVOKE_DEFAULT'
+                row.operator(GenerateOperator.bl_idname, text="Generate New Rig", icon='POSE_HLT')
 
 
 class AddBoneGroupsOperator(bpy.types.Operator):
@@ -486,100 +491,143 @@ class RevealUnlinkedWidgetOperator(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class GenerateProgressOperator(bpy.types.Operator):
-    bl_idname = "gamerig.show_generation_progress"
-    bl_label = 'Rig Generation Progress'
-    bl_options = {'REGISTER'}  
-
-    def modal(self, context, event):
-        wm = context.window_manager
-        print(self.ticks, wm.gamerig.progress_indicator)
-        if event.type == 'TIMER':
-            self.ticks += 1
-        if self.ticks > 9:
-            wm.gamerig.progress_indicator = 101 # done
-            wm.event_timer_remove(self.timer)
-            print('done')
-            return {'CANCELLED'}
-  
-        wm.gamerig.progress_indicator = self.ticks*10
-  
-        return {'RUNNING_MODAL'}
-    
-    def invoke(self, context, event):
-        self.ticks = 0
-        wm = context.window_manager
-        wm.gamerig.progress_indicator = 0
-        self.timer = wm.event_timer_add(1.0, window=context.window)
-        wm.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
-    
-    # a variable where we can store the original draw funtion  
-    prev_draw_f = lambda s,c: None
-    
-    @classmethod
-    def register(cls):
-        # save the original draw method of the Info header
-        cls.prev_draw_f = bpy.types.STATUSBAR_HT_header.draw
-
-        # create a new draw function
-        def draw(self, context):
-            # first call the original stuff
-            cls.prev_draw_f(self, context)
-            # then add the prop that acts as a progress indicator
-            wm = context.window_manager
-            progress = wm.gamerig.progress_indicator
-            if progress >= 0 and progress <= 100:
-                self.layout.separator()
-                self.layout.prop(wm.gamerig, "progress_indicator", slider=True)
-
-        # replace it
-        bpy.types.STATUSBAR_HT_header.draw = draw
-
-    @classmethod
-    def unregister(cls):
-        # recover the saved original draw method to the status bar
-        bpy.types.STATUSBAR_HT_header.draw = cls.prev_draw_f
+def draw_generation_progress(self, context):
+    if context.window != GenerateOperator._window or GenerateOperator._window is None:
+        return
+    progress = GenerateOperator._progress
+    row = self.layout.row()
+    row.ui_units_x = 13
+    row.progress(factor=progress, type='BAR', text=f"GameRig: Generating {progress:.0%}")
 
 
 class GenerateOperator(bpy.types.Operator):
     """Generates a rig from the active metarig armature"""
-
-    bl_idname      = "gamerig.generate"
-    bl_label       = "Generate Rig"
+    bl_idname = "gamerig.generate"
+    bl_label = "Generate Rig"
     bl_description = 'Generates a rig from the active metarig armature'
-    bl_options     = {'UNDO'}
+    bl_options = {'UNDO', 'BLOCKING'}
+
+    _window = None
+    _progress = 0.0
+    _timer = None
+    _steps = None
+
+    @classmethod
+    def register(cls):
+        bpy.types.STATUSBAR_HT_header.append(draw_generation_progress)
+
+    @classmethod
+    def unregister(cls):
+        bpy.types.STATUSBAR_HT_header.remove(draw_generation_progress)
 
     @classmethod
     def poll(cls, context):
-        return context.object in context.visible_objects
+        obj = context.object
+        return cls._window is None and obj is not None and obj.type == 'ARMATURE' and obj in context.visible_objects
 
     def execute(self, context):
+        # Keep EXEC_DEFAULT synchronous for scripts and background Blender.
+        steps, error = self._start_steps(context)
+        if steps is None:
+            return self._result(context, error, rollback=False)
+        error = self._advance(context, steps)
+        return self._result(context, error, rollback=True)
+
+    def invoke(self, context, event):
+        if bpy.app.background or not context.window:
+            return self.execute(context)
+
+        self._steps, error = self._start_steps(context)
+        if self._steps is None:
+            return self._result(context, error, rollback=False)
+
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.02, window=context.window)
+        self._timer_elapsed = 0.0
+        if not wm.modal_handler_add(self):
+            self.cancel(context)
+            return {'CANCELLED'}
+
+        GenerateOperator._window = context.window
+        GenerateOperator._progress = 0.0
+        # Blender also tags the global status bar for redraw when setting modal hints.
+        context.workspace.status_text_set(None)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if event.type != 'TIMER':
+            return {'RUNNING_MODAL'}
+        # Event exposes the type but not the timer that posted it.
+        elapsed = self._timer.time_duration
+        if elapsed == self._timer_elapsed:
+            return {'PASS_THROUGH'}
+        self._timer_elapsed = elapsed
+
+        error = self._advance(context, self._steps, deadline=perf_counter() + 0.012)
+        if self._steps is not None:
+            context.workspace.status_text_set(None)
+            return {'RUNNING_MODAL'}
+
+        self.cancel(context)
+        return self._result(context, error, rollback=True)
+
+    def cancel(self, context):
+        if self._timer is not None:
+            context.window_manager.event_timer_remove(self._timer)
+            self._timer = None
+        if self._steps is not None:
+            self._steps.close()
+            self._steps = None
+        if GenerateOperator._window is not None:
+            GenerateOperator._window = None
+            context.workspace.status_text_set(None)
+
+    @staticmethod
+    def _start_steps(context):
         import importlib
         importlib.reload(generate)
 
-        use_global_undo = context.preferences.edit.use_global_undo
-        context.preferences.edit.use_global_undo = False
+        metarig = context.object
+        target = generate.get_generation_target(context, metarig, get_rig_name(metarig))
+        if target and target not in context.visible_objects:
+            return None, "GAMERIG ERROR: Overwritee rig '%s' is hidden. Cannot Operate." % target.name
+        # Modal callbacks update bpy.context as Blender dispatches each event.
+        return generate.generate_rig_steps(bpy.context, metarig), None
+
+    def _advance(self, context, steps, deadline=None):
+        edit = context.preferences.edit
+        use_global_undo = edit.use_global_undo
+        edit.use_global_undo = False
         try:
-            error = generate.generate_rig(context, context.object)
-            if error:
-                self.report({'ERROR'}, error)
-                try:
-                    bpy.ops.ed.undo()
-                except RuntimeError:
-                    pass
-                return {'CANCELLED'}
-        except Exception as e:
-            self.report({'ERROR'}, f"GAMERIG ERROR: {e}")
+            while True:
+                progress = next(steps)
+                if deadline is not None and perf_counter() >= deadline:
+                    GenerateOperator._progress = progress
+                    return None
+        except StopIteration as result:
+            self._steps = None
+            return result.value
+        except Exception as error:
+            self._steps = None
+            return f"GAMERIG ERROR: {error}"
+        finally:
+            edit.use_global_undo = use_global_undo
+
+    def _result(self, context, error, *, rollback):
+        if not error:
+            return {'FINISHED'}
+
+        self.report({'ERROR'}, error)
+        if rollback and context.preferences.edit.use_global_undo and not bpy.app.background:
             try:
-                bpy.ops.ed.undo()
+                if context.mode != 'OBJECT':
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                # Snapshot the partial result so Undo returns to the last complete state.
+                if bpy.ops.ed.undo_push(message="Incomplete GameRig generation") == {'FINISHED'}:
+                    bpy.ops.ed.undo()
             except RuntimeError:
                 pass
-            return {'CANCELLED'}
-        finally:
-            context.preferences.edit.use_global_undo = use_global_undo
-        
-        return { 'FINISHED' }
+        return {'CANCELLED'}
 
 
 class ToggleArmatureReferenceOperator(bpy.types.Operator):
@@ -1110,7 +1158,6 @@ register, unregister = bpy.utils.register_classes_factory((
     RemoveBoneGroupOperator,
     RemoveAllBoneGroupOperator,
     RevealUnlinkedWidgetOperator,
-    # GenerateProgressOperator,
     GenerateOperator,
     ToggleArmatureReferenceOperator,
     EncodeMetarigOperator,

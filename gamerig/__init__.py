@@ -51,7 +51,6 @@ from bpy.types import (
 from bpy.props import (
     BoolProperty,
     IntProperty,
-    FloatProperty,
     EnumProperty,
     StringProperty,
     FloatVectorProperty,
@@ -355,18 +354,6 @@ class GlobalProperties(PropertyGroup):
         description="The target rotation mode", default='QUATERNION'
     ) # type: ignore
     q2e_convert_only_selected : BoolProperty(name="Convert Only Selected", description="Convert selected bones only", default=True) # type: ignore
-
-    # a value between [0,100] will show the slider  
-    progress_indicator : FloatProperty(
-        name="GameRig : Generating",
-        subtype='PERCENTAGE',
-        default=-1,
-        precision=1,
-        soft_min=0,
-        soft_max=100,
-        min=-1,
-        max=101,
-    ) # type: ignore
 
     @classmethod
     def register(cls):

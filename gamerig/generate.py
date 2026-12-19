@@ -27,7 +27,6 @@ from .utils import (
     rig_module_name, get_rig_type, create_widget, assign_all_widgets,
     is_org, is_mch, is_jig, random_id, basename,
     copy_attributes, gamma_correct, get_rig_name, copy_bone,
-    begin_progress, update_progress, end_progress,
     MetarigError
 )
 from . import rig_lists
@@ -162,9 +161,23 @@ def get_rig_org_bones(rig):
     return [org_bone] if org_bone else []
 
 
+def get_generation_target(context, metarig, rig_name):
+    return next((obj for obj in context.collection.objects
+                 if obj != metarig and obj.type == 'ARMATURE' and obj.name == rig_name), None)
+
+
 def generate_rig(context, metarig):
-    """ Generates a rig from a metarig.
-    """
+    """Generate a rig synchronously and return any generation error."""
+    steps = generate_rig_steps(context, metarig)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as result:
+            return result.value
+
+
+def generate_rig_steps(context, metarig):
+    """Yield progress between generation steps and return any generation error."""
     t = Timer()
 
     # clear created widget list
@@ -177,14 +190,13 @@ def generate_rig(context, metarig):
     # Find overwrite target rig if exists
     rig_name = get_rig_name(metarig)
 
-    # store rig name to property if rig name already not stored.
-    if not metarig.data.gamerig.rig_name:
-        metarig.data.gamerig.rig_name = rig_name
-
     print("Fetch rig (%s)." % rig_name)
-    obj = next((i for i in context.collection.objects if i != metarig and i.type == 'ARMATURE' and i.name == rig_name), None)
+    obj = get_generation_target(context, metarig, rig_name)
     if obj and not obj in context.visible_objects:
         return "GAMERIG ERROR: Overwritee rig '%s' is hidden. Cannot Operate." % obj.name
+
+    if not metarig.data.gamerig.rig_name:
+        metarig.data.gamerig.rig_name = rig_name
 
     # Random string with time appended so that
     # different rigs don't collide id's
@@ -415,7 +427,10 @@ def generate_rig(context, metarig):
                 append_error(bone, None, e)
         t.tick("Initialize rigs: ")
 
-        begin_progress(len(rigs.keys()) * 2)
+        # Count the work in the two rig loops, plus preparation, copying and finishing.
+        total_steps = 2 * len(rigs) + 3
+        completed = 1
+        yield completed / total_steps
 
         # Generate all the rigs.
         bpy.ops.object.mode_set(mode='OBJECT')
@@ -435,7 +450,8 @@ def generate_rig(context, metarig):
                 append_error(bone, rig, e)
                 del rigs[bone]
             tt.tick("Generate rig : %s (%s): " % (bone, rig.__class__.__module__))
-            update_progress()
+            completed += 1
+            yield completed / total_steps
 
         # Go into objectmode in the rig armature
         bpy.ops.object.mode_set(mode='OBJECT')
@@ -497,13 +513,17 @@ def generate_rig(context, metarig):
                 except TypeError:
                     pass
         
+        completed += 1
+        yield completed / total_steps
+
         for bone, rig in rigs.items():
             try:
                 rig.postprocess(context)
             except MetarigError as e:
                 append_error(bone, rig, e)
             tt.tick("PostProcess rig : %s (%s): " % (bone, rig.__class__.__module__))
-            update_progress()
+            completed += 1
+            yield completed / total_steps
         t.tick("Generate rigs: ")
     except Exception as e:
         # Cleanup if something goes wrong
@@ -514,8 +534,8 @@ def generate_rig(context, metarig):
 
         # Continue the exception
         raise e
-    finally:
-        end_progress()
+
+    yield (total_steps - 1) / total_steps
 
     # Alter marked driver targets
     if obj.animation_data:

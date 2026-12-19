@@ -151,27 +151,6 @@ def insert_before_first_period(name, text):
 
 
 #=======================
-# Progress Handler
-#=======================
-
-progress = [0, 0]
-
-def begin_progress(max):
-    progress = (0, max)
-    bpy.context.window_manager.progress_begin(progress[0], progress[1])
-    bpy.context.window_manager.gamerig.progress_indicator = 0
-
-def update_progress():
-    progress[0] += 1
-    bpy.context.window_manager.progress_update(progress[0])
-    if progress[1] > 0:
-        bpy.context.window_manager.gamerig.progress_indicator = progress[0] / progress[1] * 100
-
-def end_progress():
-    bpy.context.window_manager.progress_end()
-    bpy.context.window_manager.gamerig.progress_indicator = -1
-
-#=======================
 # Bone manipulation
 #=======================
 
